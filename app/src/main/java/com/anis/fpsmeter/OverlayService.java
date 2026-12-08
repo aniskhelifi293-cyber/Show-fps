@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -14,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -21,6 +23,7 @@ import android.text.style.AbsoluteSizeSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.WindowManager;
 import android.widget.TextView;
 
@@ -51,6 +54,8 @@ public class OverlayService extends Service {
     static final String FG_CMD =
         "dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity=|mResumedActivity|ResumedActivity:'";
     static final Pattern FG_PAT = Pattern.compile(" u\\d+ ([A-Za-z0-9_.]+)/");
+
+    static final long WIN = 400000000L; // measuring window: last 0.4 s
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WindowManager wm;
@@ -108,43 +113,53 @@ public class OverlayService extends Service {
 
     private void loop() {
         root = new Root();
-        String lastFg = "";
+        String fg = "", layersFor = "", active = null;
+        boolean want = false;
         List<String> layers = new ArrayList<>();
-        long layersAt = 0;
-        double lastFps = 0;
+        long slowAt = 0, layersAt = 0;
+        double cur = 0;
 
         while (running) {
             try {
-                Set<String> apps = new HashSet<>();
-                if (!allMode) {
-                    for (String l : root.run("cat " + LIST + " 2>/dev/null").split("\n")) {
-                        if (!l.trim().isEmpty()) apps.add(l.trim());
+                long t = SystemClock.elapsedRealtime();
+                if (t - slowAt >= 1000) {
+                    // once per second: read the app list, find the foreground app and the busiest layer
+                    slowAt = t;
+                    Set<String> apps = new HashSet<>();
+                    if (!allMode) {
+                        for (String l : root.run("cat " + LIST + " 2>/dev/null").split("\n")) {
+                            if (!l.trim().isEmpty()) apps.add(l.trim());
+                        }
+                        if (apps.isEmpty()) {
+                            ui.post(this::stopSelf);
+                            break;
+                        }
                     }
-                    if (apps.isEmpty()) {
-                        ui.post(this::stopSelf);
-                        break;
+                    fg = parseFg(root.run(FG_CMD));
+                    want = !fg.isEmpty() && (allMode || apps.contains(fg));
+                    if (want) {
+                        if (!fg.equals(layersFor) || t - layersAt > 3000) {
+                            layers = findLayers(fg);
+                            layersFor = fg;
+                            layersAt = t;
+                        }
+                        double best = -1;
+                        active = null;
+                        for (String layer : layers) {
+                            double f = fps(layer);
+                            if (f > best) { best = f; active = layer; }
+                        }
+                        cur = Math.max(best, 0);
                     }
+                } else if (want && active != null) {
+                    // between those checks: only re-measure the active layer (fast)
+                    cur = fps(active);
                 }
-                String fg = parseFg(root.run(FG_CMD));
-                boolean want = !fg.isEmpty() && (allMode || apps.contains(fg));
-                if (!want) {
-                    hide();
-                } else {
-                    long now = System.currentTimeMillis();
-                    if (!fg.equals(lastFg) || now - layersAt > 3000 || (lastFps == 0 && now - layersAt > 1000)) {
-                        layers = findLayers(fg);
-                        layersAt = now;
-                        lastFg = fg;
-                    }
-                    double best = 0;
-                    for (String layer : layers) best = Math.max(best, fps(layer));
-                    lastFps = best;
-                    show(best);
-                }
+                if (want) show(cur); else hide();
             } catch (IOException e) {
                 root.close();
             } catch (Exception ignored) { }
-            try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+            try { Thread.sleep(100); } catch (InterruptedException e) { break; }
         }
     }
 
@@ -166,7 +181,7 @@ public class OverlayService extends Service {
         return all.size() > 4 ? all.subList(0, 4) : all;
     }
 
-    /** real FPS of one layer: frames actually presented during the last second */
+    /** real FPS of one layer: frames actually presented during the last 0.4 s */
     private double fps(String layer) throws IOException {
         String out = root.run("dumpsys SurfaceFlinger --latency '" + layer + "' 2>/dev/null");
         long now = System.nanoTime();
@@ -179,14 +194,14 @@ public class OverlayService extends Service {
             long v;
             try { v = Long.parseLong(t[1]); } catch (NumberFormatException e) { continue; }
             if (v <= 0 || v == Long.MAX_VALUE) continue;
-            if (v > now - 1000000000L && v <= now + 200000000L) {
+            if (v > now - WIN && v <= now + 200000000L) {
                 n++;
                 if (v < min) min = v;
                 if (v > max) max = v;
             }
         }
         if (n >= 2 && max > min) return (n - 1) * 1e9 / (max - min);
-        return n;
+        return n * 1e9 / WIN;
     }
 
     // ----------------------------------------------------------------- overlay
@@ -207,12 +222,33 @@ public class OverlayService extends Service {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.y = dp(44);
+        final SharedPreferences prefs = getSharedPreferences("pos", MODE_PRIVATE);
+        lp.x = prefs.getInt("x", 0);
+        lp.y = prefs.getInt("y", dp(44));
+
+        // drag the counter with your finger to move it; the position is remembered
+        final int[] st = new int[4];
+        tv.setOnTouchListener((v, e) -> {
+            switch (e.getAction()) {
+                case MotionEvent.ACTION_DOWN:
+                    st[0] = (int) e.getRawX(); st[1] = (int) e.getRawY();
+                    st[2] = lp.x; st[3] = lp.y;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    lp.x = st[2] + (int) e.getRawX() - st[0];
+                    lp.y = Math.max(0, st[3] + (int) e.getRawY() - st[1]);
+                    try { wm.updateViewLayout(tv, lp); } catch (Exception ignored) { }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    prefs.edit().putInt("x", lp.x).putInt("y", lp.y).apply();
+                    return true;
+            }
+            return false;
+        });
     }
 
     private void show(final double fps) {
